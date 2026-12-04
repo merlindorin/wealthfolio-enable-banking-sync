@@ -53,7 +53,7 @@ export function mapTransactions(
     rows.push({
       accountId,
       activityType: entry.isCredit ? 'DEPOSIT' : 'WITHDRAWAL',
-      date: entry.date,
+      date: atNoonUtc(entry.date),
       symbol: '',
       amount: Math.abs(Number(tx.transaction_amount.amount)),
       currency: tx.transaction_amount.currency,
@@ -78,6 +78,11 @@ export function mapTransactions(
   return rows;
 }
 
+/** Banks give a day without a time; noon UTC keeps that day from UTC-11 to UTC+11, where midnight UTC moves it back in the Americas. */
+function atNoonUtc(day: string) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) ? `${day}T12:00:00Z` : day;
+}
+
 function sourceRecordId(
   tx: BankTransaction,
   date: string,
@@ -85,8 +90,14 @@ function sourceRecordId(
   remittance: string,
   seen: Map<string, number>,
 ) {
-  const reference = tx.entry_reference ?? tx.transaction_id;
-  if (reference) return reference;
+  // transaction_id is left out: Enable Banking documents that it can change between fetches.
+  // An entry_reference repeated in one fetch keeps a suffix, so a bank's duplicate never hides an entry.
+  const reference = tx.entry_reference;
+  if (reference) {
+    const occurrence = seen.get(`r:${reference}`) ?? 0;
+    seen.set(`r:${reference}`, occurrence + 1);
+    return occurrence ? `${reference}#${occurrence}` : reference;
+  }
 
   const key = [
     date,

@@ -2,7 +2,7 @@ import type { Account, ActivityDetails, AddonContext } from '@wealthfolio/addon-
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { buildAccountPayload } from '../lib/accounts';
 import { createClient, createSyncDeps } from '../lib/api-deps';
-import { parseCallback } from '../lib/auth-callback';
+import { parseCallback, searchFromPasted, type Callback } from '../lib/auth-callback';
 import { defaultBankColor, removeConnection, renewConnection, setBankColor, updateAccount } from '../lib/bank';
 import type { Aspsp } from '../lib/client';
 import { consentValidUntil } from '../lib/consent';
@@ -107,10 +107,15 @@ export function useBankSync(ctx: AddonContext, search: string) {
     return () => clearInterval(tick);
   }, [reload, fail]);
 
-  useEffect(() => {
-    const callback = parseCallback(search);
-    if (!callback) return;
-    (async () => {
+  const revokeSession = useCallback(
+    async (sessionId: string) => {
+      await (await createClient(api)).deleteSession(sessionId);
+    },
+    [api],
+  );
+
+  const completeAuthorisation = useCallback(
+    async (callback: Callback) => {
       if ('error' in callback) throw new Error(`Bank authorisation failed: ${callback.error}`);
       const pending = await consumePending(api.storage, callback.state);
       if (!pending) throw new Error('Unknown authorisation state; start the connection again');
@@ -129,19 +134,54 @@ export function useBankSync(ctx: AddonContext, search: string) {
           currency: a.currency ?? 'EUR',
         })),
       };
+      const replaced = existing.find(
+        (c) =>
+          c.aspsp.name === pending.name && c.aspsp.country === pending.country && c.sessionId !== session.session_id,
+      );
       await persist(renewConnection(existing, connection));
+      // A renewal opens a new session; close the old one rather than leave it open until it expires.
+      const revokeFailed = replaced
+        ? await revokeSession(replaced.sessionId).then(
+            () => null,
+            (e: unknown) => (e instanceof Error ? e.message : String(e)),
+          )
+        : null;
       await appendLog(api.storage, {
         at: Date.now(),
         kind: 'bank',
-        ok: true,
+        ok: revokeFailed === null,
         title: 'Bank connected',
-        detail: pending.name,
+        detail: revokeFailed ? `${pending.name}; previous consent not closed: ${revokeFailed}` : pending.name,
       });
       setLog(await loadLog(api.storage));
+      setAuthUrl(undefined);
       setView('add');
       api.toast.success(`Connected ${pending.name}. Link its accounts below.`);
-    })().catch(fail);
-  }, [search, api, persist, fail]);
+    },
+    [api, persist, revokeSession],
+  );
+
+  useEffect(() => {
+    const callback = parseCallback(search);
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- finishes the bank redirect on mount, setState runs after awaiting the API
+    if (callback) completeAuthorisation(callback).catch(fail);
+  }, [search, completeAuthorisation, fail]);
+
+  /** Desktop has no address for the bank to return to, so the user pastes the one their redirect page shows. */
+  const submitReturnUrl = async (pasted: string) => {
+    const callback = parseCallback(searchFromPasted(pasted));
+    if (!callback) {
+      api.toast.error('This address has no answer from the bank. Paste the full address of the page you came back to.');
+      return false;
+    }
+    try {
+      await completeAuthorisation(callback);
+      return true;
+    } catch (e) {
+      fail(e);
+      return false;
+    }
+  };
 
   const saveCredentials = async (appId: string, privateKey: string, redirect: string) => {
     try {
@@ -194,7 +234,11 @@ export function useBankSync(ctx: AddonContext, search: string) {
     }
   };
 
-  const saveAccount = async (sessionId: string, uid: string, patch: { accountId?: string; syncEnabled?: boolean }) => {
+  const saveAccount = async (
+    sessionId: string,
+    uid: string,
+    patch: { accountId?: string; syncEnabled?: boolean; importFrom?: string },
+  ) => {
     try {
       let accountId = patch.accountId;
       if (accountId === 'new') {
@@ -218,14 +262,23 @@ export function useBankSync(ctx: AddonContext, search: string) {
 
   const removeBank = async (sessionId: string) => {
     const bank = connectionsRef.current.find((c) => c.sessionId === sessionId);
+    let revokeFailed: string | null = null;
+    if (bank) {
+      try {
+        await revokeSession(sessionId);
+      } catch (e) {
+        revokeFailed = e instanceof Error ? e.message : String(e);
+        api.toast.error(`The consent at ${bank.aspsp.name} could not be closed. Revoke it from your bank.`);
+      }
+    }
     await persist(removeConnection(connectionsRef.current, sessionId)).catch(fail);
     if (bank)
       await appendLog(api.storage, {
         at: Date.now(),
         kind: 'bank',
-        ok: true,
+        ok: revokeFailed === null,
         title: 'Bank removed',
-        detail: bank.aspsp.name,
+        detail: revokeFailed ? `${bank.aspsp.name}; consent not closed: ${revokeFailed}` : bank.aspsp.name,
       });
     setLog(await loadLog(api.storage));
     setDialog(null);
@@ -310,6 +363,11 @@ export function useBankSync(ctx: AddonContext, search: string) {
   const importEntry = async (item: EntryItem) => {
     const account = connectionsRef.current.flatMap((c) => c.accounts).find((a) => a.uid === item.accountUid);
     if (!account?.accountId) return api.toast.error('Link this bank account to a Wealthfolio account first');
+    if (account.importFrom && item.date < account.importFrom) {
+      return api.toast.error(
+        `This entry is before the start date of the account (${account.importFrom}), so it is not imported.`,
+      );
+    }
     try {
       const checked = await api.activities.checkImport(
         mapTransactions(account.accountId, [item.raw], settings.rewrites),
@@ -349,6 +407,7 @@ export function useBankSync(ctx: AddonContext, search: string) {
     saveAccount,
     setColor,
     removeBank,
+    submitReturnUrl,
     sync,
     fetchEntries,
     importEntry,

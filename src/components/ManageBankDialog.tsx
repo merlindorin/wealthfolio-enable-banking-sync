@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { BANK_COLORS, bankInitials, consentTone, daysLeft, syncLabel } from '../lib/bank';
 import type { BankSync } from '../hooks/useBankSync';
+import { AuthHandoff } from './AuthHandoff';
 import { Modal } from './ui';
 
 export function ManageBankDialog({ app, sessionId }: { app: BankSync; sessionId: string }) {
@@ -60,11 +61,7 @@ export function ManageBankDialog({ app, sessionId }: { app: BankSync; sessionId:
         >
           Renew consent
         </button>
-        {app.authUrl && (
-          <a href={app.authUrl} target="_blank" rel="noreferrer" className="ebs-small">
-            Continue at your bank →
-          </a>
-        )}
+        <AuthHandoff app={app} />
       </div>
 
       <div className="ebs-col" style={{ gap: 10 }}>
@@ -112,8 +109,9 @@ export function ManageBankDialog({ app, sessionId }: { app: BankSync; sessionId:
       <div className="ebs-note ebs-bad" style={{ flexDirection: 'column' }}>
         <strong>Remove this bank</strong>
         <span>
-          Stops syncing {connection.accounts.length === 1 ? 'its account' : 'all its accounts'} and forgets the
-          connection. The {imported} imported transactions stay in Wealthfolio. You can reconnect the bank later.
+          Closes the consent at the bank, stops syncing{' '}
+          {connection.accounts.length === 1 ? 'its account' : 'all its accounts'} and forgets the connection. The{' '}
+          {imported} imported transactions stay in Wealthfolio. You can reconnect the bank later.
         </span>
         {confirming ? (
           <div className="ebs-row">
